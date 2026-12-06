@@ -33,6 +33,42 @@
               </tr>
             </table>
           </div>
+          <div class="panel-card">
+            <h3>基墨来源</h3>
+            <div class="field"><label>批次 ID</label><input v-model.number="sourceLotId" type="number" /></div>
+            <button class="btn" @click="loadSource">查来源</button>
+            <p v-if="source" class="lot-meta" style="margin-top:6px">
+              来源栏:{{ source.status }}
+              <template v-if="source.active_binding">
+                · 桶 {{ source.active_binding.barrel_no }} → {{ source.active_binding.base_ink_code }}
+                ({{ source.active_binding.bound_by }} 绑)
+              </template>
+            </p>
+          </div>
+          <div class="panel-card">
+            <h3>疑源单复核台</h3>
+            <p class="lot-meta">影子疑源单不算已核对来源;升正只保留选定那支,另一支留在单里。</p>
+            <table class="table-mini">
+              <thead>
+                <tr><th>单号</th><th>桶号</th><th>申请批号</th><th>内签批号</th><th>开单人</th><th>操作</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in tickets" :key="t.id">
+                  <td>#{{ t.id }}</td>
+                  <td>{{ t.barrel_no }}</td>
+                  <td>{{ t.claimed_base_ink_code }}</td>
+                  <td>{{ t.lid_base_ink_batch }}</td>
+                  <td>{{ t.opened_by }}</td>
+                  <td>
+                    <button class="btn" @click="promote(t, t.lid_base_ink_batch)">按内签升正</button>
+                    <button class="btn" @click="promote(t, t.claimed_base_ink_code)">按申请升正</button>
+                    <button class="btn danger" @click="reject(t)">驳回</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-if="!tickets.length" class="empty-hint">暂无待复核疑源单</p>
+          </div>
         </div>
         <p v-if="message" class="error-banner" style="margin-top:1rem">{{ message }}</p>
       </div>
@@ -66,10 +102,49 @@
       const palette = ref([]);
       const message = ref("");
       const compareResult = ref(null);
+      const sourceLotId = ref(1);
+      const source = ref(null);
+      const tickets = ref([]);
 
       async function loadPalette() {
         const data = await InkApi.palette();
         palette.value = data.references || [];
+      }
+
+      async function loadTickets() {
+        const data = await InkApi.sourceTickets("open");
+        tickets.value = data.tickets || [];
+      }
+
+      async function loadSource() {
+        message.value = "";
+        try {
+          source.value = await InkApi.labSource(sourceLotId.value);
+        } catch (e) {
+          message.value = e.message;
+        }
+      }
+
+      async function promote(t, chosen) {
+        message.value = "";
+        try {
+          await InkApi.promoteTicket(t.id, chosen);
+          message.value = "疑源单 #" + t.id + " 已按 " + chosen + " 原子升正";
+          await loadTickets();
+        } catch (e) {
+          message.value = e.message;
+        }
+      }
+
+      async function reject(t) {
+        message.value = "";
+        try {
+          await InkApi.rejectTicket(t.id);
+          message.value = "疑源单 #" + t.id + " 已驳回,用墨栏保持上一笔";
+          await loadTickets();
+        } catch (e) {
+          message.value = e.message;
+        }
       }
 
       async function compare() {
@@ -99,8 +174,25 @@
         }
       }
 
-      onMounted(loadPalette);
-      return { sw, lockId, palette, compare, lock, message, compareResult };
+      onMounted(() => {
+        loadPalette();
+        loadTickets();
+      });
+      return {
+        sw,
+        lockId,
+        palette,
+        compare,
+        lock,
+        message,
+        compareResult,
+        sourceLotId,
+        source,
+        tickets,
+        loadSource,
+        promote,
+        reject,
+      };
     },
   });
 })(window);

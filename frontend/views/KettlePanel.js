@@ -37,6 +37,29 @@
             <button class="btn primary" @click="submitFeed(k.kettle_no)">登记投料</button>
             <button class="btn" style="margin-left:6px" @click="completeWash(k.kettle_no)">标记清洗完成</button>
           </div>
+          <div class="panel-card">
+            <h3>色浆桶绑釜</h3>
+            <p class="lot-meta">桶身漆号与桶盖内签对不上就停,只落疑源单;内签褪色先换签。</p>
+            <div class="field">
+              <label>釜号</label>
+              <input v-model.number="bind.kettle_no" type="number" />
+            </div>
+            <div class="field">
+              <label>批次 ID</label>
+              <input v-model.number="bind.lot_id" type="number" />
+            </div>
+            <div class="field">
+              <label>桶身漆号</label>
+              <input v-model="bind.barrel_no" />
+            </div>
+            <div class="field">
+              <label>内签基墨批号</label>
+              <input v-model="bind.base_ink_code" />
+            </div>
+            <button class="btn primary" @click="submitBind">绑桶</button>
+            <button class="btn" style="margin-left:6px" @click="submitRelabel">换签</button>
+            <p v-if="bindResult" class="lot-meta" style="margin-top:6px">{{ bindResult }}</p>
+          </div>
         </div>
         <p v-if="message" class="error-banner" style="margin-top:1rem">{{ message }}</p>
       </div>
@@ -44,6 +67,8 @@
     setup() {
       const kettles = ref([]);
       const message = ref("");
+      const bindResult = ref("");
+      const bind = ref({ kettle_no: 1, lot_id: 1, barrel_no: "SLURRY-07", base_ink_code: "" });
       const feed = ref({
         lot_id: 1,
         channel: "A",
@@ -78,8 +103,39 @@
         }
       }
 
+      async function submitBind() {
+        message.value = "";
+        bindResult.value = "";
+        try {
+          const res = await InkApi.bindBarrel(bind.value.kettle_no, {
+            lot_id: bind.value.lot_id,
+            barrel_no: bind.value.barrel_no,
+            base_ink_code: bind.value.base_ink_code,
+          });
+          bindResult.value =
+            res.status === "bound"
+              ? "桶 " + bind.value.barrel_no + " 已绑上,正式溯源落笔"
+              : "桶号与内签对不上,已落疑源单 #" + res.ticket_id + " 待复核,正式溯源未落笔";
+        } catch (e) {
+          bindResult.value = e.message;
+        }
+      }
+
+      async function submitRelabel() {
+        message.value = "";
+        bindResult.value = "";
+        try {
+          await InkApi.relabelBarrel(bind.value.barrel_no, {
+            base_ink_batch: bind.value.base_ink_code,
+          });
+          bindResult.value = "桶 " + bind.value.barrel_no + " 已换签 " + bind.value.base_ink_code + ",可再绑";
+        } catch (e) {
+          bindResult.value = e.message;
+        }
+      }
+
       onMounted(load);
-      return { kettles, feed, submitFeed, completeWash, message };
+      return { kettles, feed, bind, bindResult, submitFeed, completeWash, submitBind, submitRelabel, message };
     },
   });
 })(window);

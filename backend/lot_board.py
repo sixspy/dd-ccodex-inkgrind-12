@@ -11,6 +11,11 @@ from pydantic import BaseModel, Field
 from backend.auth_session import require_user
 from backend.cut_stubs.fineness_block_release import FinenessGateError, assert_fineness_before_release
 from backend.cut_stubs.release_dual_stamp import DualStampError, assert_dual_stamp_on_release
+from backend.cut_stubs.slurry_barrel_source import (
+    active_edge_for_lot,
+    lot_has_open_ticket,
+    open_tickets_for_lot,
+)
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError
 from backend.sqlite_boot import (
     BOARD_COLUMNS,
@@ -53,6 +58,15 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "SELECT * FROM viscosity_readings WHERE lot_id=? ORDER BY id DESC LIMIT 3",
         (lot_id,),
     )
+    # 批次用墨栏:只取在册正式溯源边;复核之前保持上一笔对得上的绑定
+    ink_edge = active_edge_for_lot(conn, lot_id)
+    open_tickets = open_tickets_for_lot(conn, lot_id)
+    if open_tickets:
+        source_status = "待复核"
+    elif ink_edge:
+        source_status = "已核对"
+    else:
+        source_status = "未绑定"
     return {
         "id": lot["id"],
         "lot_code": lot["lot_code"],
@@ -72,6 +86,18 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "release_stamped": bool(lot["release_stamped"]),
         "grind_timer_started": bool(lot["grind_timer_started"]),
         "notes": lot["notes"],
+        "ink_usage": (
+            {
+                "barrel_no": ink_edge["barrel_no"],
+                "base_ink_code": ink_edge["base_ink_code"],
+                "bound_by": ink_edge["bound_by"],
+                "bound_at": ink_edge["bound_at"],
+            }
+            if ink_edge
+            else None
+        ),
+        "source_status": source_status,
+        "open_source_tickets": len(open_tickets),
         "swatch": sw,
         "dispatch": disp,
         "recent_feeds": feeds,
@@ -213,6 +239,8 @@ def advance_lot(
                 raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
     except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if target == "可调度" and lot_has_open_ticket(db.conn, lot_id):
+        raise HTTPException(status_code=422, detail="基墨来源待复核,错源缸不能进调度队列")
     now = _now()
     db.conn.execute(
         "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",

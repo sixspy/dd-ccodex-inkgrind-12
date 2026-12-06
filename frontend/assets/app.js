@@ -60,6 +60,20 @@ const LotDrawer = {
         <div class="stat-chip"><strong>{{ formatHue(lot.hue) }}</strong>色相</div>
       </div>
       <div class="drawer-section">
+        <h3>批次用墨</h3>
+        <div class="tag-row">
+          <span class="tag" :class="lot.source_status === '已核对' ? 'ok' : (lot.source_status === '待复核' ? 'warn' : '')">
+            来源 {{ lot.source_status || '未绑定' }}
+          </span>
+        </div>
+        <p class="lot-meta" v-if="lot.ink_usage">
+          桶号 <strong>{{ lot.ink_usage.barrel_no }}</strong> → 基墨 {{ lot.ink_usage.base_ink_code }}
+          · {{ lot.ink_usage.bound_by || '—' }} 绑于 {{ lot.ink_usage.bound_at || '—' }}
+        </p>
+        <p class="lot-meta" v-else>尚无在册绑桶溯源</p>
+        <p class="lot-meta" v-if="lot.open_source_tickets">待复核疑源单 {{ lot.open_source_tickets }} 张,用墨栏保持上一笔</p>
+      </div>
+      <div class="drawer-section">
         <h3>质检戳</h3>
         <div class="tag-row">
           <span class="tag" :class="lot.fineness_pass ? 'ok' : 'warn'">细度</span>

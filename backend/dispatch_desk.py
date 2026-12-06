@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from backend.auth_session import require_user
+from backend.cut_stubs.slurry_barrel_source import lot_has_open_ticket
 from backend.cut_stubs.trial_batch_retail_tag import TrialRetailError, assert_trial_not_marked_retail, dispatch_label
 from backend.sqlite_boot import Database, fetch_all, fetch_one, get_database
 
@@ -30,7 +31,11 @@ def dispatch_queue(
         SELECT l.*, d.schedulable, d.marked_retail, d.priority, d.window_start, d.window_end
         FROM ink_lots l
         JOIN dispatch_slots d ON d.lot_id = l.id
-        WHERE l.board_column='可调度' OR d.schedulable=1
+        WHERE (l.board_column='可调度' OR d.schedulable=1)
+          AND NOT EXISTS(
+              SELECT 1 FROM suspect_source_tickets t
+              WHERE t.lot_id=l.id AND t.status='open'
+          )
         ORDER BY d.priority ASC, l.updated_at DESC
         """,
     )
@@ -71,6 +76,8 @@ def mark_retail(
         assert_trial_not_marked_retail(lot, body.mark_retail)
     except TrialRetailError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if lot_has_open_ticket(db.conn, body.lot_id):
+        raise HTTPException(status_code=422, detail="基墨来源待复核,调度卡片不接收,连草稿色号也不显示")
     db.conn.execute(
         """
         UPDATE ink_lots SET sale_color_code=?, updated_at=? WHERE id=?

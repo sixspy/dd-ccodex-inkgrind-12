@@ -88,6 +88,34 @@
     compareSwatch(payload) {
       return request("/api/lab/swatch", { method: "POST", body: JSON.stringify(payload) });
     },
+    bindBarrel(kettleNo, payload) {
+      return request("/api/kettles/" + kettleNo + "/bind-barrel", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    relabelBarrel(barrelNo, payload) {
+      return request("/api/kettles/barrels/" + encodeURIComponent(barrelNo) + "/relabel", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    labSource(lotId) {
+      return request("/api/lab/source/" + lotId);
+    },
+    sourceTickets(status) {
+      const q = status ? "?status=" + encodeURIComponent(status) : "";
+      return request("/api/lab/source-tickets" + q);
+    },
+    promoteTicket(ticketId, chosen) {
+      return request("/api/lab/source-tickets/" + ticketId + "/promote", {
+        method: "POST",
+        body: JSON.stringify({ chosen_base_ink_code: chosen }),
+      });
+    },
+    rejectTicket(ticketId) {
+      return request("/api/lab/source-tickets/" + ticketId + "/reject", { method: "POST" });
+    },
     lockFormula(lotId) {
       return request("/api/lab/lock-formula", {
         method: "POST",

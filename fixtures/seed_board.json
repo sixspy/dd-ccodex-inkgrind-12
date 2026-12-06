@@ -30,6 +30,13 @@
       "last_wash_hue": "紫罗兰"
     }
   ],
+  "barrels": [
+    {"barrel_no": "SLURRY-07", "base_ink_batch": "BASE-BK-900", "label_state": "clear"},
+    {"barrel_no": "SLURRY-08", "base_ink_batch": "BASE-BK-900", "label_state": "clear"},
+    {"barrel_no": "SLURRY-11", "base_ink_batch": "BASE-CYN-01", "label_state": "clear"},
+    {"barrel_no": "SLURRY-12", "base_ink_batch": "BASE-CYN-02", "label_state": "clear"},
+    {"barrel_no": "SLURRY-13", "base_ink_batch": "BASE-MAG-12", "label_state": "faded"}
+  ],
   "lots": [
     {
       "lot_code": "IG-2401-A",

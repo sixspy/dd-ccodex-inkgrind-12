@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from backend.auth_session import require_user
-from backend.cut_stubs.slurry_barrel_source import BarrelSourceError, assert_barrel_base_ink_matches
+from backend.cut_stubs.slurry_barrel_source import (
+    BIND_LOCK,
+    BarrelLabelFadedError,
+    BarrelSourceError,
+    BarrelUnknownError,
+    TicketChoiceError,
+    TicketClosedError,
+    assert_barrel_base_ink_matches,
+    list_tickets,
+    promote_ticket,
+    reject_ticket,
+    source_display,
+)
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError, assert_swatch_before_formula_lock, swatch_delta_e
 from backend.cut_stubs.wrong_tint_reversal import TintCorrectionError, assert_correction_mode_chosen
 from backend.sqlite_boot import Database, fetch_one, get_database
@@ -145,22 +158,93 @@ class BarrelBindBody(BaseModel):
 @router.post("/api/lab/bind-barrel")
 def bind_barrel(
     body: BarrelBindBody,
+    response: Response,
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
+    """旧绑桶口(保留兼容):委托分散釜绑桶写口,以在籍桶盖内签为准。"""
+    from backend.kettle_ops import bind_barrel_for_lot
+
+    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+    if not lot:
+        raise HTTPException(status_code=404, detail="批次不存在")
     try:
         assert_barrel_base_ink_matches(body.expected_base_ink_code, body.base_ink_code, body.barrel_no)
-    except BarrelSourceError as exc:
+        result = bind_barrel_for_lot(
+            db,
+            lot_id=body.lot_id,
+            barrel_no=body.barrel_no,
+            claimed=body.base_ink_code,
+            actor=user["username"],
+        )
+    except (BarrelSourceError, BarrelUnknownError, BarrelLabelFadedError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        INSERT INTO slurry_bindings(barrel_no,base_ink_code,lot_id,bound_at)
-        VALUES(?,?,?,?)
-        """,
-        (body.barrel_no, body.base_ink_code, body.lot_id, _now()),
-    )
-    db.conn.commit()
-    return {"status": "bound"}
+    if result["status"] == "suspect":
+        response.status_code = 202
+    return result
+
+
+@router.get("/api/lab/source/{lot_id}")
+def lab_source_display(
+    lot_id: int,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """基墨来源显示:待复核只认疑源单,已核对只认在册正式溯源边。"""
+    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+    if not lot:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    return source_display(db.conn, lot_id)
+
+
+@router.get("/api/lab/source-tickets")
+def lab_source_tickets(
+    status: str | None = Query(default=None),
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """疑源单复核台:每张单写清两支基墨各自的批号。"""
+    return {"tickets": list_tickets(db.conn, status)}
+
+
+class PromoteBody(BaseModel):
+    chosen_base_ink_code: str = Field(min_length=2, max_length=40)
+
+
+@router.post("/api/lab/source-tickets/{ticket_id}/promote")
+def promote_source_ticket(
+    ticket_id: int,
+    body: PromoteBody,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """复核更正后原子升正:同一事务替换溯源边并结单,只保留选定那支。"""
+    with BIND_LOCK:
+        try:
+            result = promote_ticket(
+                db.conn, ticket_id, body.chosen_base_ink_code, user["username"], _now()
+            )
+        except (TicketClosedError, TicketChoiceError, BarrelSourceError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except sqlite3.IntegrityError as exc:
+            db.conn.rollback()
+            raise HTTPException(status_code=409, detail="另一路已升正,本路留在疑源单里") from exc
+    return {"status": "promoted", **result}
+
+
+@router.post("/api/lab/source-tickets/{ticket_id}/reject")
+def reject_source_ticket(
+    ticket_id: int,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """驳回疑源单:结单不动正式链,用墨栏保持上一笔对得上的绑定。"""
+    with BIND_LOCK:
+        try:
+            ticket = reject_ticket(db.conn, ticket_id, user["username"], _now())
+        except (TicketClosedError, BarrelSourceError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"status": "rejected", "ticket": ticket}
 
 
 class TintCorrectionBody(BaseModel):

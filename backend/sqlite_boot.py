@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable
 
 _CONN_LOCK = threading.Lock()
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 DEFAULT_DB = os.environ.get(
     "INKGRIND_DB",
@@ -164,6 +164,34 @@ DDL_STATEMENTS: tuple[str, ...] = (
         base_ink_code TEXT NOT NULL,
         lot_id INTEGER NOT NULL,
         bound_at TEXT NOT NULL,
+        bound_by TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS barrel_registry (
+        barrel_no TEXT PRIMARY KEY,
+        base_ink_batch TEXT NOT NULL,
+        label_state TEXT NOT NULL DEFAULT 'clear',
+        updated_by TEXT,
+        updated_at TEXT
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS suspect_source_tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        barrel_no TEXT NOT NULL,
+        lot_id INTEGER NOT NULL,
+        claimed_base_ink_code TEXT NOT NULL,
+        lid_base_ink_batch TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        opened_by TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        resolved_by TEXT,
+        resolved_at TEXT,
+        chosen_base_ink_code TEXT,
         FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
     );
     """,
@@ -197,6 +225,22 @@ DDL_STATEMENTS: tuple[str, ...] = (
 )
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """老库补列:slurry_bindings 增加绑桶人与在册标记;同一桶在册边唯一。"""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(slurry_bindings)")}
+    if "bound_by" not in cols:
+        conn.execute("ALTER TABLE slurry_bindings ADD COLUMN bound_by TEXT")
+    if "active" not in cols:
+        conn.execute("ALTER TABLE slurry_bindings ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_slurry_active_barrel
+        ON slurry_bindings(barrel_no) WHERE active=1
+        """
+    )
+    conn.commit()
+
+
 def connect(db_path: str | None = None) -> sqlite3.Connection:
     path = db_path or DEFAULT_DB
     Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -210,6 +254,7 @@ def init_database(conn: sqlite3.Connection) -> None:
     with _CONN_LOCK:
         for stmt in DDL_STATEMENTS:
             conn.executescript(stmt)
+        _migrate(conn)
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta(key,value) VALUES(?,?)",
             ("version", str(_SCHEMA_VERSION)),
@@ -278,6 +323,20 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
                 1 if kettle.get("solvent_valve_ok", True) else 0,
                 kettle.get("last_wash_hue"),
                 1 if kettle.get("wash_complete", True) else 0,
+            ),
+        )
+    for barrel in payload.get("barrels", []):
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO barrel_registry(barrel_no,base_ink_batch,label_state,updated_by,updated_at)
+            VALUES(?,?,?,?,?)
+            """,
+            (
+                barrel["barrel_no"],
+                barrel["base_ink_batch"],
+                barrel.get("label_state", "clear"),
+                "seed",
+                now,
             ),
         )
     for lot in payload.get("lots", []):

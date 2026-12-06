@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from backend.auth_session import require_user
@@ -13,6 +14,18 @@ from backend.cut_stubs.dual_feed_race import DualFeedRaceError, assert_single_ch
 from backend.cut_stubs.dual_grind_kettle_claim import KettleClaimError, assert_kettle_not_double_claimed
 from backend.cut_stubs.feed_solvent_same_pen import SamePenAlignError, assert_wet_and_solvent_same_pen
 from backend.cut_stubs.kettle_align_feed import KettleAlignError, assert_kettle_aligned_for_feed
+from backend.cut_stubs.slurry_barrel_source import (
+    BIND_LOCK,
+    BarrelLabelFadedError,
+    BarrelSourceError,
+    BarrelUnknownError,
+    active_edge_for_barrel,
+    assert_barrel_bindable,
+    lookup_barrel,
+    open_suspect_ticket,
+    relabel_barrel,
+    write_formal_edge,
+)
 from backend.cut_stubs.solvent_valve_grind_timer import SolventValveTimerError, assert_valve_before_grind_timer
 from backend.sqlite_boot import Database, fetch_all, fetch_one, get_database
 
@@ -124,6 +137,149 @@ def register_feed(
     )
     db.conn.commit()
     return {"status": "recorded", "kettle": kettle_dict(fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,)))}
+
+
+class BarrelBindBody(BaseModel):
+    lot_id: int
+    barrel_no: str = Field(min_length=2, max_length=40)
+    base_ink_code: str = Field(min_length=2, max_length=40)
+    expected_base_ink_code: str | None = None  # 兼容旧客户端;服务端以在籍内签为准
+
+
+def bind_barrel_for_lot(
+    db: Database, *, lot_id: int, barrel_no: str, claimed: str, actor: str
+) -> dict[str, Any]:
+    """分散釜绑桶写口(乙路径):查在籍内签,对得上才落正式溯源边。
+
+    对不上就停,只落影子疑源单(写清两支批号),正式溯源边零增;
+    同一桶两路抢绑,只许一边原子升正,另一边留在疑源单里。
+    """
+    now = _now()
+    with BIND_LOCK:
+        registry = lookup_barrel(db.conn, barrel_no)
+        assert_barrel_bindable(registry, barrel_no)  # 不在籍/内签褪色:停
+        lid = registry["base_ink_batch"]  # type: ignore[index]
+        if claimed != lid:
+            ticket_id = open_suspect_ticket(
+                db.conn,
+                barrel_no=barrel_no,
+                lot_id=lot_id,
+                claimed=claimed,
+                lid=lid,
+                reason="mismatch",
+                actor=actor,
+                now=now,
+            )
+            db.conn.commit()
+            return {
+                "status": "suspect",
+                "reason": "mismatch",
+                "ticket_id": ticket_id,
+                "barrel_no": barrel_no,
+                "claimed_base_ink_code": claimed,
+                "lid_base_ink_batch": lid,
+            }
+        existing = active_edge_for_barrel(db.conn, barrel_no)
+        if existing and not (existing["lot_id"] == lot_id and existing["base_ink_code"] == claimed):
+            # 桶已被另一路占用:这路留在疑源单里
+            ticket_id = open_suspect_ticket(
+                db.conn,
+                barrel_no=barrel_no,
+                lot_id=lot_id,
+                claimed=claimed,
+                lid=lid,
+                reason="race_conflict",
+                actor=actor,
+                now=now,
+            )
+            db.conn.commit()
+            return {
+                "status": "suspect",
+                "reason": "race_conflict",
+                "ticket_id": ticket_id,
+                "barrel_no": barrel_no,
+                "claimed_base_ink_code": claimed,
+                "lid_base_ink_batch": lid,
+            }
+        if existing:
+            return {"status": "bound", "binding": existing, "idempotent": True}
+        try:
+            edge_id = write_formal_edge(db.conn, barrel_no, claimed, lot_id, actor, now)
+            db.conn.commit()
+        except sqlite3.IntegrityError:
+            # 唯一索引兜底:并发下另一路已升正,这路留在疑源单里
+            db.conn.rollback()
+            ticket_id = open_suspect_ticket(
+                db.conn,
+                barrel_no=barrel_no,
+                lot_id=lot_id,
+                claimed=claimed,
+                lid=lid,
+                reason="race_conflict",
+                actor=actor,
+                now=now,
+            )
+            db.conn.commit()
+            return {
+                "status": "suspect",
+                "reason": "race_conflict",
+                "ticket_id": ticket_id,
+                "barrel_no": barrel_no,
+                "claimed_base_ink_code": claimed,
+                "lid_base_ink_batch": lid,
+            }
+        return {
+            "status": "bound",
+            "binding": active_edge_for_barrel(db.conn, barrel_no),
+            "edge_id": edge_id,
+        }
+
+
+@router.post("/api/kettles/{kettle_no}/bind-barrel")
+def bind_barrel_at_kettle(
+    kettle_no: int,
+    body: BarrelBindBody,
+    response: Response,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    kettle = fetch_one(db.conn, "SELECT * FROM kettle_units WHERE kettle_no=?", (kettle_no,))
+    if not kettle:
+        raise HTTPException(status_code=404, detail="釜不存在")
+    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+    if not lot:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if body.expected_base_ink_code is not None and body.expected_base_ink_code != body.base_ink_code:
+        raise HTTPException(status_code=422, detail="自报基墨与期望基墨自相矛盾,停笔")
+    try:
+        result = bind_barrel_for_lot(
+            db,
+            lot_id=body.lot_id,
+            barrel_no=body.barrel_no,
+            claimed=body.base_ink_code,
+            actor=user["username"],
+        )
+    except (BarrelUnknownError, BarrelLabelFadedError, BarrelSourceError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if result["status"] == "suspect":
+        response.status_code = 202
+    return result
+
+
+class RelabelBody(BaseModel):
+    base_ink_batch: str = Field(min_length=2, max_length=40)
+
+
+@router.post("/api/kettles/barrels/{barrel_no}/relabel")
+def relabel_barrel_lid(
+    barrel_no: str,
+    body: RelabelBody,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """换签:桶盖内签褪色或字迹模糊时重贴,换签后再绑,不得凭记忆填写。"""
+    barrel = relabel_barrel(db.conn, barrel_no, body.base_ink_batch, user["username"], _now())
+    return {"barrel": barrel, "relabeled_by": user["username"]}
 
 
 class AlignBody(BaseModel):
